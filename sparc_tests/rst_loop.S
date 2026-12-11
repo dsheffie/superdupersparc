@@ -15,6 +15,21 @@ _start:
 	bne	2b
 	 nop
 #endif
+#ifdef VRAM
+	/* the CG14's VRAM first (kodiak_soc sends 0xfc000000 to the memory bus),
+	 * as OBP's cgfourteen probe does before a reset (the board's reset hang
+	 * needs a CG14) */
+	set	0xfc000000, %l0
+	set	0x55aa55aa, %l1
+	mov	64, %l2
+3:	sta	%l1, [%l0] 0x20
+	add	%l0, 4, %l0
+	subcc	%l2, 1, %l2
+	bne	3b
+	 nop
+	set	0xfc000000, %l0
+	lda	[%l0] 0x20, %l1
+#endif
 	ba	go
 	 nop
 	.align	64

@@ -1,10 +1,10 @@
 # Handoff: non-blocking L2 and L1D work, for a backport to r9999
 
-Source: superdupersparc branch `l2-multimiss` (remote `superdupersparc`,
-github.com/dsheffie/superdupersparc). r9999 is the same lineage: superdupersparc forked from
-it, and `l2.sv`, `l1d.sv` and `core_l1d_l1i.sv` still share most of their structure.
-Read each commit's diff alongside this note. The design reasoning is in the commit
-messages and in the RTL comments at each change.
+Source: superdupersparc `main` (remote `superdupersparc`, github.com/dsheffie/superdupersparc;
+the work was done on branch `l2-multimiss`, now merged). r9999 is the same lineage:
+superdupersparc forked from it, and `l2.sv`, `l1d.sv` and `core_l1d_l1i.sv` still share most
+of their structure. Read each commit's diff alongside this note. The design reasoning is in
+the commit messages and in the RTL comments at each change.
 
 | commit | what | backport? |
 |---|---|---|
@@ -13,6 +13,12 @@ messages and in the RTL comments at each change.
 | `2aff1e5` | SPARC page walker as a cached L2 requester; `sparc_tests/l2_bw` | walker: **no** (MIPS refills in software). `l2_bw`: port the idea |
 | `10dfdd6` | `ooo_core --warmup N` (stats after N retired instructions) | yes, it's a `top.cc` change; checkpoint studies need it |
 | `b7e77b8` | pipelined L2 hit path (`L2_PIPE`), combinational arbiter, N engines (`L1D_PF_ENGINES`), early engine requests | yes |
+| `1958c0b` | co-sim: a device's DMA completes only after its lines reach the RTL image | check henry's tb: if it mirrors DMA into the RTL behind L2 snoops, it has the same race |
+| `e3ba4b6` | sim-only L1I fill check (DPI from `l1i.sv`) | optional, cheap |
+| `a9db9d9` | L1D: only the ROB head may start a walk while a walk fault is cached | **no**: it's the SPARC hardware walker's one-entry fault cache; r9999 has no walker |
+| `7ee3ce3` | PMU: 64-bit cycles/retired at `rd %asr16-19` | idea only: MIPS has CP0 Count; a retired-instruction counter would be new |
+| `e0fc3d1` | **associative L2**: `L2_WAYS`, `L2_REPL`, `L2_SEL_STAGE` | **yes, the biggest win here**; see the section below and the `ENABLE_R10000` caveat |
+| `8d9b20e` | `sparc_tests/l2_mlp` sources, this note | - |
 
 ## The design in one page
 
@@ -82,6 +88,25 @@ The pipelined L2 needs no model change. Its four RTL obligations, R1–R4, are i
 - The older path still runs for loads that missed while every engine was busy: while the main miss waits (`INJECT_RELOAD`), the engine scans the queue and checks a candidate via port 1.
 - Engine count is limited to 5 by the 3-bit source id. Going further is the `nu_l1d` way: one source plus a miss-queue-slot tag carried through the L2.
 
+**Associative L2 (`e0fc3d1`, `l2.sv`, `machine.vh`; test `sparc_tests/l2_ways.S`).**
+- **Knobs** (all `ifndef`-guarded in `machine.vh`):
+  - `L2_WAYS`: any integer, non-powers of two included (default 1). `LG_L2_NUM_SETS` becomes sets *per way*; capacity = `L2_WAYS × 2^LG_L2_NUM_SETS × 16 B`.
+  - `L2_REPL`: 0 NRU (default; it *is* LRU at 2 ways), 1 SRRIP, 2 BRRIP, 3 DRRIP (32+32 leader sets, 10-bit PSEL starting at 511), 4 RAND (free-running 16-bit LFSR, `(lfsr * L2_WAYS) >> 16`, no per-set state). All take the first invalid way first.
+  - `L2_SEL_STAGE`: registers the way select, one extra cycle per L2 lookup, so the N-way tag compare and the 128-bit way mux land in different cycles.
+- **How it works:**
+  - Every line RAM (data, tag, valid, dirty, `pres`, `ipres`) is one `reg_ram1r1w` per way (`g_way[]` generate), all read at `t_idx`; every write enable is ANDed with a one-hot way.
+  - **The FSM is unchanged.** It still sees one line through `w_tag`/`w_valid`/`w_dirty`/`w_pres`/`w_ipres`/`w_d0`, which now come from the *selected* way: the hit way, else the victim. With 1 way the select is a constant and the design is cycle-identical to before (checked on every directed test and 8 CINT95 points).
+  - The first lookup cycle latches the choice in `r_way` (`r_way_lock`), held through probes, L1I drops and a miss's writeback + refill, because replacement state updates as the miss leaves the lookup state; recomputing later could name a different way.
+  - The parked fill (hit-under-miss) installs into `r_fp_way`, chosen when it parked: in IDLE the RAM outputs belong to another set.
+  - Every by-address path goes through the same lookup and so searches all ways: snoops (WBINV/drop), INVL, PGDROP, `MEM_WB`, uncached ops, hit-form block ops, walker reads. Probe/L1I-drop/writeback addresses are built from the selected way's tag.
+  - Flush-all walks every way of each set (`r_fway`); it takes `L2_WAYS` times as long.
+  - Replacement state lives in a `repl_ram` word per set beside the tags (N bits NRU, 2N bits RRIP); updated by LW/SW hits and fills, not by the hit that follows a line's own fill (so the insertion value survives).
+  - With `L2_SEL_STAGE` the first CHECK cycle does nothing but register `t_pick` into `r_way`/`r_hit` (and locks), holding `t_idx`; from the next cycle only flops drive the muxes and write enables. No new FSM state (all 16 encodings were in use).
+- **Build errors on purpose:** `L2_WAYS > 1` with `L2_PIPE` (the pipelined hit path would need a second, overlapping way select), and **with `ENABLE_R10000`**.
+- **The `ENABLE_R10000` caveat matters for r9999.** The R10000 index-form block ops pick a line by *address bit*, not by way. A real R10000's secondary cache is 2-way and its index-form CACHE ops name the way with a low address bit (from memory; verify against the R10000 user's manual's CACHE-op section); r9999 needs that mapping (index-op way bit → `r_way`) before associativity can be enabled with IRIX/IP28 support. Every other MIPS-only op (`MEM_INVL`/`MEM_WB`/`MEM_PGDROP`, hit-form CACHE ops) is by address and works as is.
+- **Debug hooks that needed updating:** the sim-only inclusion checker (PRESCHK in `core_l1d_l1i.sv`) read `l2cache.tag_ram`/`valid_ram`/`pres_ram` by name; it now searches every way.
+- **Pre-existing quirks the work exposed** (also present at 1 way, not fixed): the sim-only `[l2-pd-drop]` check fires falsely when the parked fill installs in IDLE (it reads the IDLE-cycle RAM outputs); a non-fill miss (INVL/snoop/uncached) whose victim has `ipres` set drops that unrelated line from the L1I (harmless, wasteful).
+
 ## Results (superdupersparc, for calibration; r9999 will differ)
 
 `sparc_tests/l2_bw`: one 32-bit load per 16-byte line, cycles per line; the L2-resident band is 128–512KB.
@@ -99,9 +124,28 @@ CINT95, 80 checkpoints of 10M instructions at memlat 37:
 - **The SPARC walker was the big win:** vortex +31%, li +26%, compress +10%, all from cached page walks.
 - **The L2 and L1D work was within ±1% on CINT95** at 32-entry TLBs, because SPARC loads were throttled by DTLB misses before they reached the L1D. The DTLB took 20 misses per 1K instructions on go and compress, and the walker is serial.
 - **A 64-entry DTLB gave go +3.7%, compress +2.5% and vortex +1.1%.**
-- Warm-up (2M instructions) and 512-entry-TLB sweeps were still running at handoff. If you need them, they're under `/mnt/usb/dsheffie/c95ck/runs_wu/`.
+- Silicon A/B (Kodiak, CINT95): the same bit with and without `L1D_MULTI_MISS` + `L2_HIT_UNDER_MISS` differed by ±2–8% per benchmark in *both* directions, i.e. boot-to-boot noise. The non-blocking pieces don't show on silicon either.
 
-r9999 has a 48-entry JTLB with software refill, so its TLB picture is different. Measure before concluding anything.
+**Associative L2**, CINT95 80 checkpoints, memlat 37, 2M warm-up + 10M measured (`runs_wu/<variant>/37/`):
+
+| config | geomean IPC | vs 512KB 1-way |
+|---|---|---|
+| 512KB 1-way (before) | 0.779 | - |
+| 1MB 1-way (bound) | 0.864 | +10.9% |
+| 512KB 2-way NRU / + `L2_SEL_STAGE` | 0.887 / 0.878 | +14.0% / +12.7% |
+| 512KB 2-way DRRIP / RAND | 0.887 / 0.881 | +13.8% / +13.1% |
+| 512KB 4-way NRU / + `L2_SEL_STAGE` | 0.899 / 0.890 | +15.5% / +14.3% |
+| 384KB 3-way NRU / + `L2_SEL_STAGE` | 0.873 / 0.863 | +12.1% / +10.8% |
+| 768KB 3-way NRU | 0.914 | +17.3% |
+
+- **Conflict misses dominate:** 512KB 2-way beats doubling to 1MB direct-mapped. perl's L2 miss rate goes 36.6% → 2.6% at 2-way (+38% IPC); go and gcc gain ~20%.
+- **Policy barely matters:** NRU (=LRU at 2 ways), DRRIP and RAND within ~1%; DRRIP adds nothing behind the L1s. Use NRU.
+- **`L2_SEL_STAGE` costs 1.1%** (0.2% m88ksim .. 2.0% vortex), as predicted from L2 accesses per instruction (worst case +1 cycle per access = 0.2–2.5%).
+- **384KB 3-way loses compress** (capacity: its tables need >384KB), otherwise matches 2-way.
+- **Silicon** (Kodiak, Ultra96-v2, 100 MHz, 512KB 2-way NRU + `L2_SEL_STAGE`, GCC 4.7 `-O3 -flto` binaries on Solaris 8): CINT95 cycles **−8.2% geomean** vs direct-mapped (perl −24%, gcc −13%, go/vortex −8%, compress −6%, the rest −1..−2%), about two-thirds of the sim gain; it also cut the run-to-run noise that page placement caused in the direct-mapped L2.
+- **FPGA timing (Kodiak, 216 BRAM tiles):** 2-way + `L2_SEL_STAGE` closes at WNS +0.026 (BRAM 97%, LUT 94.4%); its worst paths are in the L1D (`r_req2` → data-RAM WE) and the FP convert, not the L2. 4-way fails (−0.118, BRAM 99.8%); 384KB 3-way fails (−0.118, LUT 95.1%: the non-power-of-two muxing). Without `L2_SEL_STAGE` 2-way was not tried on Kodiak. r9999/henry's BRAM budget is different: size the ways to it.
+
+r9999 has a 48-entry JTLB with software refill, so its TLB picture is different. Measure before concluding anything. The associative L2 should carry over best: it fixes conflicts in a physically indexed L2, and those don't depend on the TLB.
 
 ## Differences to handle in r9999
 
@@ -113,7 +157,8 @@ r9999 has a 48-entry JTLB with software refill, so its TLB picture is different.
 - **Arbiter:** r9999 still has `GNT_*` states and `t_l2_passthru`. Port the combinational select; `b7e77b8` removes both.
 - **Caches:** the default L1D is 16KB (one colour bit fewer) and the L2 128KB. `N_PIDX`/colour logic is parameterized, so check `L1D_N_COLOUR` = 1 cases compile.
 - **MIPS-only ops** (CACHE ops, `MEM_INVL`/`MEM_WB`/`MEM_PGDROP`, R10000 block ops, `l2_nocache`) are all slow path. `w_s0_fast` admits only cacheable opcode 4/7.
-- **`henry` on the FPGA, and AXI:** hit-under-miss keeps `mem_req_*` driven from `r_fp_*` while a fill is parked. Confirm Henry's AXI master tolerates that. It isn't verified on superdupersparc silicon yet; a Kodiak build was in progress at handoff.
+- **`henry` on the FPGA, and AXI:** hit-under-miss keeps `mem_req_*` driven from `r_fp_*` while a fill is parked. Confirm Henry's AXI master tolerates that. Kodiak (same AXI wrapper lineage) has now run Solaris 2.5.1/8 and full CINT92/CINT95 on silicon with it enabled, so it works there; Henry's master may differ.
+- **Associative L2:** add the R10000 index-op way mapping before enabling `L2_WAYS > 1` with `ENABLE_R10000` (see the L2 section). Without IRIX/R10000 support it ports as is.
 
 ## Suggested order, each step validated before the next
 
@@ -122,6 +167,7 @@ r9999 has a 48-entry JTLB with software refill, so its TLB picture is different.
 3. `L2_HIT_UNDER_MISS`. Watch the "parked/taken/deferred" counters.
 4. `L2_PIPE` + `reg_ram1r1w`.
 5. Engines, early request, then N engines.
+6. Associative L2: first `L2_WAYS=1` and prove it cycle-identical; then 2-way NRU (+ `L2_SEL_STAGE` for the FPGA) with `sparc_tests/l2_ways.S` ported to MIPS (it puts code, data and called routines in one L2 set so dirty evictions, L1 probes, L1I drops and parked fills all happen). This step doesn't depend on 2–5 and could go first if the goal is performance.
 
 Validate each with co-sim (the checker), a perf A/B with `--warmup`, and a pipe trace (`--pipelog` + `gen_html`) to see where cycles go. The trace found every real limit here; aggregate counters misled twice.
 

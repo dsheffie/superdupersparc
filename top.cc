@@ -1062,6 +1062,18 @@ extern "C" void pt_event(int rob_ptr, int letter, long long cycle) {
     pt::ev[rob_ptr & 63].emplace_back((uint64_t)cycle, (char)letter);
   }
 }
+/* --bplog: one line per retired branch from l1i's bp_retire hook: pc, taken,
+ * mispredicted, the retired history it saw, the speculative history its fetch
+ * group's T1/T2 lookup used, the T1/T2 hits and indices (all hex) */
+static FILE *g_bplog = nullptr;
+extern "C" void bp_retire(int pc, int took, int fault, long long arch_hist, long long fetch_hist,
+			  int t1_hit, int t2_hit, int t1_idx, int t2_idx) {
+  if(g_bplog != nullptr) {
+    fprintf(g_bplog, "%x %d %d %llx %llx %d %d %x %x\n", pc, took, fault,
+	    static_cast<unsigned long long>(arch_hist), static_cast<unsigned long long>(fetch_hist),
+	    t1_hit, t2_hit, t1_idx, t2_idx);
+  }
+}
 extern "C" void pt_retire(int rob_ptr) {
   pt::cur = rob_ptr & 63;
 }
@@ -1207,7 +1219,7 @@ static bool attach_scsi(sun4m_t *m, const std::vector<std::string> &specs, scsi_
 int main(int argc, char **argv) {
   namespace po = boost::program_options;
   bool enable_checker = true, user = false;
-  std::string pipelog, sparc_binary;
+  std::string pipelog, sparc_binary, bplog;
   std::string log_name = "log.txt";
   std::string pushout_name = "pushout.txt";
   std::string branch_name = "branch_info.txt";
@@ -1262,6 +1274,7 @@ int main(int argc, char **argv) {
       ("branch", po::value<std::string>(&branch_name), "branch log filename")
       ("memlat,m", po::value<uint64_t>(&mem_lat)->default_value(4), "memory latency")
       ("pipelog,p", po::value<std::string>(&pipelog), "log for pipeline tracing")
+      ("bplog", po::value<std::string>(&bplog), "per-retired-branch predictor history log")
       ("pipestart", po::value<uint64_t>(&pipestart)->default_value(0), "when to start logging")
       ("pipeend", po::value<uint64_t>(&pipeend)->default_value(~0UL), "when to stop logging")
       ("pmu", po::value<bool>(&g_pmu_report)->default_value(false), "print the HW_TOPDOWN counters (read through pmu_sel/pmu_value) at exit")
@@ -1278,6 +1291,9 @@ int main(int argc, char **argv) {
     po::variables_map vm;
     po::store(po::parse_command_line(argc, argv, desc), vm);
     po::notify(vm);
+    if(not bplog.empty()) {
+      g_bplog = fopen(bplog.c_str(), "w");
+    }
     for(const std::string &r : storm_region_s) {
       const size_t c = r.find(':');
       g_storm_regions.push_back({std::stoull(r.substr(0, c), nullptr, 16),
@@ -1875,6 +1891,9 @@ int main(int argc, char **argv) {
   }
 
   tb->final();
+  if(g_bplog != nullptr) {
+    fclose(g_bplog);
+  }
   t0 = timestamp() - t0;
 
   if(!incorrect) {

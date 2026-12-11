@@ -446,6 +446,11 @@ endfunction
    logic 		  n_delay_slot, r_delay_slot;
    logic 		  t_take_br, t_is_cflow;
    logic 		  t_update_spec_hist;
+   /* the second insn of a pushed pair is a branch: its own history bit, after the
+    * head's (one bit per branch, as retirement shifts them) -- a predicted-not-taken
+    * conditional in a sequential pair (0), or the [insn, taken branch] pair's (1) */
+   logic 		  t_update_spec_hist2;
+   logic 		  t_spec_hist2_bit;
    
    logic [31:0] 	  t_insn_data, t_insn_data2;
    logic [`M_WIDTH-1:0]   t_simm;
@@ -1019,6 +1024,8 @@ endfunction
 	t_is_cflow = 1'b0;
 	t_gb_take1 = 1'b0;
 	t_update_spec_hist = 1'b0;
+	t_update_spec_hist2 = 1'b0;
+	t_spec_hist2_bit = 1'b0;
 	t_is_call = 1'b0;
 	t_is_ret = 1'b0;
 	t_init_pht = 1'b0;
@@ -1270,7 +1277,8 @@ endfunction
 			       * target (r_pc), exactly as the branch-alone path does */
 			      t_push_insn2 = 1'b1;
 			      t_gb_take1 = 1'b1;
-			      t_update_spec_hist = 1'b1;
+			      t_update_spec_hist2 = 1'b1;
+			      t_spec_hist2_bit = 1'b1;
 			      n_delay_slot = 1'b1;
 			      n_cache_pc = r_cache_pc + 'd8;
 			      t_cache_tag = N_TAG_BITS'(n_cache_pc[(`M_WIDTH-1):TAG_LSB]);
@@ -1285,6 +1293,7 @@ endfunction
 			      /* two sequential insns (no predicted-taken cflow among them);
 			       * idx <= 2 here since the 16B line end bounds t_first_branch */
 			      t_push_insn2 = 1'b1;
+			      t_update_spec_hist2 = (select_pd(t_jump_out, t_insn_idx + 2'd1) != 4'd0);
 			      n_cache_pc = r_cache_pc + 'd8;
 			      t_cache_tag = N_TAG_BITS'(n_cache_pc[(`M_WIDTH-1):TAG_LSB]);
 			      n_pc = r_cache_pc + 'd12;
@@ -1820,6 +1829,33 @@ endfunction
 	  end
      end
 
+`ifdef VERILATOR
+   /* sim-only predictor check (top.cc --bplog): the speculative history each fetch
+    * group's T1/T2 lookup used, kept per BPU entry, and at every branch retirement
+    * logged beside the retired (true) history that branch saw */
+   import "DPI-C" function void bp_retire(input int pc, input int took, input int fault,
+					   input longint arch_hist, input longint fetch_hist,
+					   input int t1_hit, input int t2_hit,
+					   input int t1_idx, input int t2_idx);
+   logic [`GBL_HIST_LEN-1:0] r_t1_hist;
+   logic [`GBL_HIST_LEN-1:0] r_bpu_hist[N_BPU_TBL-1:0];
+   always_ff@(posedge clk)
+     begin
+	r_t1_hist <= r_spec_gbl_hist;
+	if(t_bpu_alloc)
+	  begin
+	     r_bpu_hist[r_bpu_idx] <= r_t1_hist;
+	  end
+	if(!reset && branch_pc_valid)
+	  begin
+	     bp_retire(branch_pc[31:0], {31'd0, took_branch}, {31'd0, branch_fault},
+		       64'(r_arch_gbl_hist), 64'(r_bpu_hist[branch_bpu_idx]),
+		       {31'd0, r_bpu_t1_hit[branch_bpu_idx]}, {31'd0, r_bpu_t2_hit[branch_bpu_idx]},
+		       32'(r_bpu_t1_idx[branch_bpu_idx]), 32'(r_bpu_t2_idx[branch_bpu_idx]));
+	  end
+     end // always_ff
+`endif
+
    always_ff@(posedge clk)
      begin
 	r_t1_idx <= t_t1_n_idx;
@@ -2184,9 +2220,16 @@ endfunction
 	  begin
 	     n_spec_gbl_hist = n_arch_gbl_hist;
 	  end
-	else if(t_update_spec_hist)
+	else
 	  begin
-	     n_spec_gbl_hist = {r_spec_gbl_hist[`GBL_HIST_LEN-2:0], t_take_br | t_gb_take1};
+	     if(t_update_spec_hist)
+	       begin
+		  n_spec_gbl_hist = {n_spec_gbl_hist[`GBL_HIST_LEN-2:0], t_take_br};
+	       end
+	     if(t_update_spec_hist2)
+	       begin
+		  n_spec_gbl_hist = {n_spec_gbl_hist[`GBL_HIST_LEN-2:0], t_spec_hist2_bit};
+	       end
 	  end
      end // always_comb
 
