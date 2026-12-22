@@ -382,6 +382,8 @@ module core(clk,
    output logic 			  got_ud;
    output logic 			  got_bad_addr;
    output logic [`LG_ROB_ENTRIES:0] 	  inflight;
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   localparam N_ROB_ENTRIES = (1<<`LG_ROB_ENTRIES);
    output logic [N_ROB_ENTRIES-1:0] dbg_rob_inflight;
    output logic [4:0]			  core_state;
    
@@ -434,6 +436,33 @@ module core(clk,
    /* the flat arch register index (0..N_INT_ARCH-1) rides in PRF-width uop fields;
     * narrow it to index the integer RATs */
    localparam LG_N_INT_ARCH = $clog2(`N_INT_ARCH_REGS);
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   logic	n_step_last, r_step_last, t_step_edge;
+   logic [63:0] r_cycle;
+   logic [31:0] r_serialize_cycle;
+   logic r_trap_inj, n_trap_inj;
+   logic [(`M_WIDTH-1):0] r_restart_npc, n_restart_npc;
+   logic r_restart_npc_valid, n_restart_npc_valid;
+   logic 		r_wm_active;            /* a window miss, ARCH_FAULT .. WMISS_SEQ */
+   logic 		t_wm_spill, t_wm_fill, t_wm_done;
+   wire w_lsu_st_pending;
+   logic		  r_psr_et, n_psr_et;
+   logic r_nf_inj, n_nf_inj;
+   logic [`M_WIDTH-1:0] r_wm_pc, r_wm_npc;
+   wire w_ldd_lo_done;
+   wire [`LG_ROB_ENTRIES-1:0] w_ldd_lo_rob;
+   wire w_rob_empty;
+   logic [7:0] 		  r_tbr_tt, n_tbr_tt;   /* written when a trap is taken */
+   logic [31:12] 	  r_tbr_tba, n_tbr_tba;
+   logic [`M_WIDTH-1:0] r_trap_pc, r_trap_npc;
+   logic 		r_wm_trap, r_wm_ds;
+   logic [`LG_PRF_ENTRIES-1:0] t_wm_preg;
+   wire w_dec_hold;
+   wire w_nf_skip;
+   wire w_rob_head_complete;
+   wire w_rob_next_head_complete;
+   wire w_head_dcti;
+   wire [LG_N_INT_ARCH-1:0] w_wm_flat;
    function automatic logic [LG_N_INT_ARCH-1:0] arch_idx(input logic [`LG_PRF_ENTRIES-1:0] a);
       begin
 	 arch_idx = a[LG_N_INT_ARCH-1:0];
@@ -560,7 +589,6 @@ module core(clk,
    endfunction // wm_victim
    /* N_ROB_ENTRIES = pointer index space (masks/ports indexed by rob_ptr stay 2^LG);
     * ROB_ENTRIES = real capacity (storage arrays, pointer wrap) */
-   localparam N_ROB_ENTRIES = (1<<`LG_ROB_ENTRIES);
    localparam ROB_ENTRIES = `ROB_ENTRIES;
    localparam ROB_POW2 = (ROB_ENTRIES == N_ROB_ENTRIES);
    localparam N_UQ_ENTRIES = (1<<`LG_UQ_ENTRIES);
@@ -1202,7 +1230,6 @@ module core(clk,
    assign dbg_wp_data = 32'd0;
 `endif
 
-   logic	n_step_last, r_step_last, t_step_edge;
    always_comb
      begin
 	n_step_last = r_step_last;
@@ -1843,8 +1870,6 @@ module core(clk,
    assign restart_pc = r_restart_pc;
    assign restart_npc = r_restart_npc;
    assign restart_npc_valid = r_restart_npc_valid;
-   logic [(`M_WIDTH-1):0] r_restart_npc, n_restart_npc;
-   logic r_restart_npc_valid, n_restart_npc_valid;
    always_ff@(posedge clk)
      begin
 	r_restart_npc_valid <= reset ? 1'b0 : n_restart_npc_valid;
@@ -1868,8 +1893,6 @@ module core(clk,
    assign took_branch = r_took_branch;
    
    
-   logic [63:0] r_cycle;
-   logic [31:0] r_serialize_cycle;
    always_ff@(posedge clk)
      begin
 	r_cycle <= reset ? 'd0 : r_cycle + 'd1;
@@ -2300,12 +2323,12 @@ module core(clk,
    logic t_restart_complete;
    
    wire	w_rob_next_empty = (r_rob_next_head_ptr == r_rob_tail_ptr);
-   wire w_rob_empty = (r_rob_head_ptr == r_rob_tail_ptr);
+   assign w_rob_empty = (r_rob_head_ptr == r_rob_tail_ptr);
 
-   wire w_rob_head_complete = r_rob_sd_complete[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]] &
+   assign w_rob_head_complete = r_rob_sd_complete[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]] &
 	r_rob_complete[r_rob_head_ptr[`LG_ROB_ENTRIES-1:0]];
    
-   wire	w_rob_next_head_complete = r_rob_sd_complete[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]] &
+   assign w_rob_next_head_complete = r_rob_sd_complete[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]] &
 	r_rob_complete[r_rob_next_head_ptr[`LG_ROB_ENTRIES-1:0]];
    
 								      
@@ -4852,13 +4875,10 @@ module core(clk,
    logic		  r_psr_s, n_psr_s;
    assign psr_s = r_psr_s;
    logic		  r_psr_ps, n_psr_ps;
-   logic		  r_psr_et, n_psr_et;
    logic		  r_psr_ef, n_psr_ef;
    logic [3:0]		  r_psr_pil, n_psr_pil;
    logic [`LG_NWINDOWS-1:0] r_arch_cwp, n_arch_cwp;
    logic [`NWINDOWS-1:0]  r_wim, n_wim;
-   logic [31:12] 	  r_tbr_tba, n_tbr_tba;
-   logic [7:0] 		  r_tbr_tt, n_tbr_tt;   /* written when a trap is taken */
    /* the decode-time (speculative) CWP: the window the next decoded instruction
     * names its registers in.  Reloaded from the committed CWP whenever the decode
     * queue is cleared (every restart path clears it) or a CWP-writing serializing
@@ -4929,14 +4949,14 @@ module core(clk,
 			  t_rob_head.is_fpe ? 8'h08 :   /* fp_exception */
 			  8'h02;
    /* the ROB head is a CTI in another CTI's delay slot (a DCTI couple) */
-   wire w_head_dcti = t_rob_head.dcti;
+   assign w_head_dcti = t_rob_head.dcti;
    /* nPC of the trapped instruction: a delay slot's is its branch's target */
    wire [`M_WIDTH-1:0] w_trap_npc = t_rob_head.in_delay_slot ? r_last_branch_target : (t_rob_head.pc + 'd4);
    /* MCR.NF: a data-access fault at the ROB head is recorded (mmu_fault_valid)
     * but not trapped, whatever ET is: the instruction is skipped -- its access
     * was never made, a load's rd keeps its value -- and execution goes on at its
     * npc (interpret.cc: "the access is dropped") */
-   wire w_nf_skip = (r_state == ARCH_FAULT) & t_rob_head.mmu.fault & mmu_ctrl_nf;
+   assign w_nf_skip = (r_state == ARCH_FAULT) & t_rob_head.mmu.fault & mmu_ctrl_nf;
    wire w_take_trap = (r_state == ARCH_FAULT) & r_psr_et & !w_nf_skip & !t_rob_head.is_wmiss;
    /* an fp_exception's ftt: an FPop the FPU punted (a denormal operand or a tiny
     * result: unfinished_FPop) or one with an enabled IEEE exception (exec.sv
@@ -4970,10 +4990,7 @@ module core(clk,
 	  end
      end
 `endif
-   logic r_trap_inj, n_trap_inj;
    /* the injection is an NF skip's single NOP (w_nf_uop), not a trap's TRAP_L1/L2 */
-   logic r_nf_inj, n_nf_inj;
-   logic [`M_WIDTH-1:0] r_trap_pc, r_trap_npc;
    always_ff@(posedge clk)
      begin
 	r_trap_inj <= reset ? 1'b0 : n_trap_inj;
@@ -4995,16 +5012,11 @@ module core(clk,
     * cycles: backing RF -> a fresh ALU-half register through the ALU write
     * port).  Then RAT, and the restart at the instruction. */
    logic [7:0] 		r_grp_res, n_grp_res;   /* resident window groups */
-   logic 		r_wm_active;            /* a window miss, ARCH_FAULT .. WMISS_SEQ */
    logic [7:0] 		r_wm_need;
-   logic 		r_wm_trap, r_wm_ds;
-   logic [`M_WIDTH-1:0] r_wm_pc, r_wm_npc;
    logic [1:0] 		r_wm_phase, n_wm_phase;   /* 0 decide, 1 spill, 2 fill, 3 settle */
    logic [2:0] 		r_wm_grp, n_wm_grp;
    logic [4:0] 		r_wm_idx, n_wm_idx;
-   logic 		t_wm_spill, t_wm_fill, t_wm_done;
-   logic [`LG_PRF_ENTRIES-1:0] t_wm_preg;
-   wire [LG_N_INT_ARCH-1:0] w_wm_flat = LG_N_INT_ARCH'(8) + LG_N_INT_ARCH'({r_wm_grp, r_wm_idx[3:0]});
+   assign w_wm_flat = LG_N_INT_ARCH'(8) + LG_N_INT_ARCH'({r_wm_grp, r_wm_idx[3:0]});
    wire w_wm_start = (r_state == ARCH_FAULT) & t_rob_head.is_wmiss;
 
    always_comb
@@ -5220,7 +5232,7 @@ module core(clk,
    wire uop_t w_nf_uop = nf_uop(r_trap_pc);
    wire w_trap_push = r_trap_inj & (r_state == ACTIVE) & !t_clr_dq;
    /* decode waits out a serializing CWP/PSR/WIM writer at the ROB head */
-   wire w_dec_hold = !t_rob_empty & retire_writes_cwp(t_rob_head.opcode);
+   assign w_dec_hold = !t_rob_empty & retire_writes_cwp(t_rob_head.opcode);
 
    /* serializing ops whose retirement changes what decode reads (CWP, PSR.S/ET/EF,
     * WIM).  They restart the front end once COMPLETE but retire a cycle or more
@@ -5447,9 +5459,6 @@ module core(clk,
    
    
    logic [319:0] w_dbg_exec_snap;
-   wire w_ldd_lo_done;
-   wire [`LG_ROB_ENTRIES-1:0] w_ldd_lo_rob;
-   wire w_lsu_st_pending;
    /* the PMU's retired-instruction count (rd %asr18/19, exec.sv S_RDASR): the
     * architectural retirements the co-sim checker steps, retire_valid and
     * retire_two_valid */

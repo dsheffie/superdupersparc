@@ -242,6 +242,26 @@ module exec(clk,
     * and the ldd completes in the ROB only once rd+1 is written (ldd_lo_done):
     * before that its rd+1 register could be freed and reused under the late
     * write. */
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   localparam N_FCR_PRF_ENTRIES = (1<<`LG_FCR_PRF_ENTRIES);
+   logic [`LG_FCR_PRF_ENTRIES-1:0] r_sd_fcr;   /* its fcc register */
+   logic [`M_WIDTH-1:0] r_wfl_data;
+   wire [`LG_FCR_PRF_ENTRIES-1:0] w_fpu_fcr_ptr;
+   logic 			t_flash_clear;
+   logic [7:0] r_fcr_prf[N_FCR_PRF_ENTRIES-1:0];
+   logic t_fp_uq_empty, t_fp_uq_full, t_fp_uq_next_full;
+   logic t_push_one_fp, t_push_two_fp, t_pop_fp_uq;
+   wire        w_fpu_result_valid, w_fpu_fcr_valid;
+   logic [N_FCR_PRF_ENTRIES-1:0] r_fcr_prf_inflight, n_fcr_prf_inflight;
+   wire [`LG_ICC_PRF_ENTRIES-1:0] w_mul_icc_dst;
+   wire [`LG_PRF_ENTRIES-1:0]     w_fpu_dst_ptr;
+   logic [`LG_PRF_ENTRIES-1:0] r_cvt_dst;
+   logic        r_cvt_valid;
+   logic 		r_wsp_valid, r_wfl_valid;
+   logic [`LG_PRF_ENTRIES-1:0] r_wfl_preg;
+   logic [`LG_FCR_PRF_ENTRIES-1:0] r_ldfsr_fcr;
+   wire w_skid_bypass;
+   wire [63:0] w_fp_wb0_data;
    logic r_park_valid;
    logic [`LG_PRF_ENTRIES-1:0] r_park_ptr;
    logic [31:0] r_park_data;
@@ -550,7 +570,6 @@ module exec(clk,
    /* store data capture */
    logic 	t_sd_go, r_sd_go, r_sd_fp, r_sd_fp_hi, r_sd_zero, r_sd_std;
    logic 	r_sd_fsr;   /* stfsr: the FSR is the data */
-   logic [`LG_FCR_PRF_ENTRIES-1:0] r_sd_fcr;   /* its fcc register */
    /* SPARC std reads its two data registers through the one store-data port on
     * consecutive cycles: r_sd_std_ph2 = this cycle reads rd+1 (r_sd_hi holds rd) */
    logic 	r_sd_std_ph2;
@@ -564,7 +583,6 @@ module exec(clk,
    logic             t_push_two_mem,  t_push_two_int;
    logic             t_push_one_mem,  t_push_one_int;
    
-   logic 			t_flash_clear;
    always_comb
      begin
 	t_flash_clear = ds_done;
@@ -1549,7 +1567,6 @@ module exec(clk,
     * here from its start. */
    logic [`LG_PRF_ENTRIES-1:0] r_div_dst;
    logic [`LG_ICC_PRF_ENTRIES-1:0] r_div_icc_dst;
-   wire [`LG_ICC_PRF_ENTRIES-1:0] w_mul_icc_dst;
    logic 		       r_div_dst_val, r_div_cc, r_div_signed, r_div_min_m1;
    always_ff@(posedge clk)
      begin
@@ -1757,7 +1774,7 @@ module exec(clk,
    /* bypass the FIFO when it is empty and a fresh AGU'd request is ready this
     * cycle: drive t_mem_tail straight to the L1D (which accepts combinationally
     * and registers into r_req2), saving the enqueue->dequeue cycle. */
-   wire w_skid_bypass = (r_mq_head_ptr == r_mq_tail_ptr) & r_mem_ready;
+   assign w_skid_bypass = (r_mq_head_ptr == r_mq_tail_ptr) & r_mem_ready;
    assign mem_req       = w_skid_bypass ? t_mem_tail : t_mem_head;
    assign mem_req_valid = !mem_q_empty | r_mem_ready;
 `else
@@ -1894,7 +1911,6 @@ module exec(clk,
    // FP execution pipe (mirrors mipscore: in-order FP UQ -> fpu -> port 2)
    // =================================================================
    localparam N_FP_UQ_ENTRIES   = (1<<`LG_FP_UQ_ENTRIES);
-   localparam N_FCR_PRF_ENTRIES = (1<<`LG_FCR_PRF_ENTRIES);
 
    /* FP issue queue: a normal circular queue, issued strictly in-order (no
     * scheduler) -- exactly like mipscore.  Sources wake on r_fp_prf_inflight /
@@ -1902,14 +1918,11 @@ module exec(clk,
     * own ROB port (complete_bundle_2) with no shared writeback-bitvec. */
    uop_t r_fp_uq[N_FP_UQ_ENTRIES];
    uop_t fp_uq;
-   logic t_fp_uq_empty, t_fp_uq_full, t_fp_uq_next_full;
    logic [`LG_FP_UQ_ENTRIES:0] r_fp_uq_head_ptr, n_fp_uq_head_ptr;
    logic [`LG_FP_UQ_ENTRIES:0] r_fp_uq_tail_ptr, n_fp_uq_tail_ptr;
    logic [`LG_FP_UQ_ENTRIES:0] r_fp_uq_next_tail_ptr, n_fp_uq_next_tail_ptr;
-   logic t_push_one_fp, t_push_two_fp, t_pop_fp_uq;
 
    /* renamed FCR (FP condition-code byte) physical register file */
-   logic [7:0] r_fcr_prf[N_FCR_PRF_ENTRIES-1:0];
    /* FP condition codes live ONLY here.  r_fcsr holds bits 23 and 31:25 at zero
     * and CFC1 ORs the renamed vector back in, so the two cannot drift apart --
     * which is how `ctc1 $t,$31; bc1t' came to read a stale condition code. */
@@ -1919,15 +1932,11 @@ module exec(clk,
 	 fcc_expand = {cc[7:1], 1'b0, cc[0], 23'd0};
       end
    endfunction
-   logic [N_FCR_PRF_ENTRIES-1:0] r_fcr_prf_inflight, n_fcr_prf_inflight;
 
    /* fpu outputs */
    wire [63:0] w_fpu_result;
    wire [4:0]  w_fpu_fflags;
    wire        w_fpu_denorm;
-   wire        w_fpu_result_valid, w_fpu_fcr_valid;
-   wire [`LG_PRF_ENTRIES-1:0]     w_fpu_dst_ptr;
-   wire [`LG_FCR_PRF_ENTRIES-1:0] w_fpu_fcr_ptr;
    wire [`LG_ROB_ENTRIES-1:0]     w_fpu_rob_ptr;
 
    /* single-cycle FP convert (fpu_f2i / fpu_i2f) -- shares the bank0 write port +
@@ -1949,8 +1958,6 @@ module exec(clk,
    wire [63:0] w_f2i_out, w_i2f_out, w_f2f_out;
    wire [4:0]  w_f2i_fflags, w_i2f_fflags, w_f2f_fflags;
    wire        w_f2f_denorm;
-   logic        r_cvt_valid;
-   logic [`LG_PRF_ENTRIES-1:0] r_cvt_dst;
    logic [`LG_ROB_ENTRIES-1:0] r_cvt_rob;
    logic [63:0] r_cvt_result;
    logic [4:0]  r_cvt_fflags;
@@ -2062,7 +2069,7 @@ module exec(clk,
      end // always_ff@ (posedge clk)
    wire [`LG_PRF_ENTRIES-1:0] w_fp_wb0_ptr = w_fdiv_complete ? w_fdiv_dst_ptr : w_fpu_result_valid ? w_fpu_dst_ptr : r_cvt_dst;
    wire [63:0] w_fp_wb0_res = w_fdiv_complete ? w_fdiv_y : w_fpu_result_valid ? w_fpu_result : r_cvt_result;
-   wire [63:0] w_fp_wb0_data = !r_fp_mrg_v[w_fp_wb0_ptr] ? w_fp_wb0_res :
+   assign w_fp_wb0_data = !r_fp_mrg_v[w_fp_wb0_ptr] ? w_fp_wb0_res :
 			       r_fp_mrg_hi[w_fp_wb0_ptr] ? {w_fp_wb0_res[31:0], r_fp_mrg_keep[w_fp_wb0_ptr]} :
 			       {r_fp_mrg_keep[w_fp_wb0_ptr], w_fp_wb0_res[31:0]};
 
@@ -3472,9 +3479,10 @@ module exec(clk,
    assign w_cached = (mem_uq.asi[7:4] != 4'h2) & asi_is_memory(mem_uq.asi);
    assign w_mapped = (mem_uq.asi[7:2] == 6'b000010);
    assign w_seg = 2'd0;
+   /* declared ahead of first use (strict tools such as XSIM reject use before declaration) */
+   wire w_bad_seg_perms;
    assign w_bad_seg_perms = 1'b0;
 
-   wire w_bad_seg_perms;
 
    always_comb
      begin
@@ -3847,10 +3855,7 @@ module exec(clk,
     * store-data port (rdptr3, idle while drained) and writes the next cycle; a
     * fill reads here and writes the PRF through the ALU port the next cycle. */
    logic [`M_WIDTH-1:0] r_wbk[127:0];
-   logic 		r_wsp_valid, r_wfl_valid;
    logic [6:0] 		r_wsp_bidx;
-   logic [`LG_PRF_ENTRIES-1:0] r_wfl_preg;
-   logic [`M_WIDTH-1:0] r_wfl_data;
 `ifdef VERILATOR
    import "DPI-C" function longint loadgpr(input int regid);
    logic [6:0] 		r_wbk_seed;
@@ -3980,7 +3985,6 @@ module exec(clk,
     * trapped, writes the FSR and its fcc register */
    logic r_ldfsr_valid;
    logic [`LG_ROB_ENTRIES-1:0] r_ldfsr_rob;
-   logic [`LG_FCR_PRF_ENTRIES-1:0] r_ldfsr_fcr;
    wire w_ldfsr_issue = r_mem_ready & !r_mem_uq_commit & (mem_uq.op == S_LDFSR);
    assign t_ldfsr_wr = r_ldfsr_valid & mem_rsp_valid & (mem_rsp_rob_ptr == r_ldfsr_rob) & !mem_rsp_faulted;
    always_ff@(posedge clk)
