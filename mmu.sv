@@ -52,7 +52,6 @@ module mmu(clk,
 	   fault_level,
 	   fault_at,
 	   fault_va,
-	   fault_asi,
 	   mem_req_valid,
 	   mem_req_addr,
 	   mem_req_data,
@@ -102,7 +101,6 @@ module mmu(clk,
    input logic [1:0] fault_level;
    input logic [2:0] fault_at;
    input logic [31:0] fault_va;
-   input logic fault_asi;   /* a bus error of an alternate-space access: FSR bit 16 (qemu) */
 
    output logic mem_req_valid;
    output logic [`PA_WIDTH-1:0] mem_req_addr;   /* line aligned */
@@ -140,6 +138,9 @@ module mmu(clk,
    assign tlb_flush = r_tlb_flush;
    logic [`SRMMU_CTX_BITS-1:0] r_ctx;
    logic [31:0] n_fsr, n_far;
+   /* the pending fault (not yet read) is a data fault: FT set, AT not an
+    * instruction access (2/3) */
+   wire w_pend_data = (r_fsr[4:2] != 3'd0) & (r_fsr[7:5] != 3'd2) & (r_fsr[7:5] != 3'd3);
 
    assign ctrl_e = r_ctrl[0];
    assign ctrl_nf = r_ctrl[1];
@@ -183,17 +184,15 @@ module mmu(clk,
 	  end
 	if(fault_valid && (fault_ft == FT_BUS_ERROR))
 	  begin
-	     /* interpret.cc mmu_bus_error: a pending translation fault (FT 1-4)
-	      * keeps priority (only OW is set); otherwise the bus error replaces
-	      * the status (OW if it was a bus error too) */
-	     if((r_fsr[4:2] == 3'd0) || (r_fsr[4:2] > 3'd4))
+	     /* a data bus error, as interpret.cc mmu_bus_error (Viking Table
+	      * 4-10): a pending translation error (FT 4) is kept; any other
+	      * pending fault is replaced, OW if it was a data fault too (AT not
+	      * 2/3).  BE (bit 10) is set; CS (bit 16) stays clear for the
+	      * memory ASIs */
+	     if(r_fsr[4:2] != 3'd4)
 	       begin
-		  n_fsr = {15'd0, fault_asi, 6'd0, fault_level, fault_at, fault_ft, 1'b1, (r_fsr[4:2] == FT_BUS_ERROR)};
+		  n_fsr = {21'd0, 1'b1, fault_level, fault_at, fault_ft, 1'b1, w_pend_data};
 		  n_far = fault_va;
-	       end
-	     else
-	       begin
-		  n_fsr = r_fsr | 32'd1;
 	       end
 	  end
 	else if(fault_valid)

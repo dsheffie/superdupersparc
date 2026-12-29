@@ -1005,7 +1005,6 @@ module core_l1d_l1i(clk,
    /* the L1D's record of a data bus error (l1d.sv buserr_*) */
    wire 			  w_buserr_valid;
    wire [2:0] 			  w_buserr_at;
-   wire 			  w_buserr_asi;
    wire [31:0] 			  w_buserr_pa;
    wire 			  w_mmu_ctrl_bm;
    wire [`SRMMU_CTX_BITS-1:0] 	  w_mmu_ctx;
@@ -1039,7 +1038,6 @@ module core_l1d_l1i(clk,
 	    .fault_level(w_mmu_fault_valid ? w_mmu_fault.level : 2'd0),
 	    .fault_at(w_mmu_fault_valid ? w_mmu_fault.at : w_buserr_at),
 	    .fault_va(w_mmu_fault_valid ? w_mmu_fault_va : w_buserr_pa),
-	    .fault_asi(!w_mmu_fault_valid & w_buserr_asi),
 	    .mem_req_valid(w_mmu_mem_req_valid),
 	    .mem_req_addr(w_mmu_mem_req_addr),
 	    .mem_req_data(w_mmu_mem_req_data),
@@ -1144,7 +1142,6 @@ module core_l1d_l1i(clk,
 	       .mmu_ctrl_ac(w_mmureg_ctrl[15]),
 	       .buserr_valid(w_buserr_valid),
 	       .buserr_at(w_buserr_at),
-	       .buserr_asi(w_buserr_asi),
 	       .buserr_pa(w_buserr_pa),
 	       .mmu_ctrl_bm(w_mmu_ctrl_bm),
 	       .mmu_ctx(w_mmu_ctx),
