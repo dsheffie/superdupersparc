@@ -1089,6 +1089,20 @@ void execSparc(state_t *s) {
     return;
   }
   const uint32_t inst = ld_phys<uint32_t>(s, fetch_pa);
+  /* An instruction fetch from a physical address nothing answers.  No OS
+   * recovers from it (Linux: BAD_TRAP; NetBSD: signal or panic), and the RTL
+   * has no fetch bus-error path (it executes whatever the bus returned), so
+   * name it: in ooo_core co-sim this line explains the divergence that follows.
+   * Rate-limited so a loop cannot fill the disk. */
+  if(s->bus_error) {
+    static uint32_t n_ifetch_be = 0;
+    if(n_ifetch_be < 16) {
+      fprintf(stderr, "ISS: bad phys addr for ifetch: pa 0x%llx pc 0x%x icnt %llu (MMU %s)%s\n",
+	      static_cast<unsigned long long>(fetch_pa), pc, static_cast<unsigned long long>(s->icnt),
+	      (s->mmu_ctrl & MCR_E) ? "on" : "off", (n_ifetch_be == 15) ? " -- further reports suppressed" : "");
+    }
+    n_ifetch_be++;
+  }
   if(s->bus_error and mmu_bus_error(s, fetch_pa, false, true, false)) {
     take_trap(s, TT_IACCESS_ERROR);
     return;
